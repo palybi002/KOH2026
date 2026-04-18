@@ -470,7 +470,12 @@ def train(args: argparse.Namespace) -> None:
     map_pool = load_map_pool(args.map_file, args.maps_dir)
     print("loaded maps:", ", ".join(layout.name for layout in map_pool))
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+    elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        device = torch.device("mps")
+    else:
+        device = torch.device("cpu")
     print(f"device={device}")
 
     policy_net = DQN(input_dim=OBSERVATION_DIM, output_dim=ACTION_COUNT * 2).to(device)
