@@ -37,6 +37,12 @@
 - action mask 感知的采样与贪心选择
 - opponent pool（scripted + 冻结 checkpoint）交叉训练
 
+训练稳定性备注（已在代码默认参数中启用）：
+
+- 更慢的 epsilon 衰减（避免很快锁死在坏策略）
+- 默认不做 reward clip（保留终局胜负信号）
+- 更强的目标导向奖励塑形（降低长期全负回报）
+
 说明：
 - 没有使用会改变提交结构的 Dueling/C51/NoisyNet 头。
 - 提交仍需匹配官方固定结构（77 -> 256 -> 256 -> 18）。
@@ -123,6 +129,68 @@ PYTHON_BIN=/Users/playbi/code/py_learn/.venv/bin/python NUM_WORKERS=8 bash train
 输出目录：
 - 中间池：`runs/pool_attack/`、`runs/pool_defense/`
 - 最终候选：`runs/final/attack_final.safetensors`、`runs/final/defense_final.safetensors`
+
+## 5.3 自动化脚本（拉对局数据 -> 训练 -> 上传）
+
+脚本：`koh_autopipeline.py`
+
+它会按顺序执行：
+
+1. 登录平台
+2. 拉取当前回合地图与对局数据（可选回放）
+3. 调用 `train_crossplay_cycle.sh` 训练
+4. 自动上传 `attack_final.safetensors` 与 `defense_final.safetensors`
+
+先设置账号环境变量：
+
+```bash
+export KOH_USERNAME="你的账号"
+export KOH_PASSWORD="你的密码"
+```
+
+单次执行：
+
+```bash
+cd /Users/playbi/code/py_learn/ctf_2026/KOH2026
+/Users/playbi/code/py_learn/.venv/bin/python koh_autopipeline.py --python-bin /Users/playbi/code/py_learn/.venv/bin/python --num-workers 8 --cycles 1
+```
+
+循环执行（例如每 30 分钟一次）：
+
+```bash
+/Users/playbi/code/py_learn/.venv/bin/python koh_autopipeline.py --python-bin /Users/playbi/code/py_learn/.venv/bin/python --num-workers 8 --cycles 1 --loop-minutes 30
+```
+
+常用开关：
+
+- 只抓数据不训练不上传：`--no-train --no-upload`
+- 训练但不上传：`--no-upload`
+- 不抓回放：`--no-fetch-replays`
+- 指定回合：`--round-id <id>`
+
+说明：请仅在比赛规则允许的范围内使用自动化功能。
+
+## 5.4 每图专家 + Rainbow 融合训练
+
+脚本：`koh_rainbow_specialist_pipeline.py`
+
+思路：
+
+1. 先对每张地图分别训练专家模型（attack/defense）
+2. 对专家权重做 model soup（参数均值）得到单模型初始化
+3. 在全图增强池中做 Rainbow 交叉微调，输出最终单提交模型
+
+示例：
+
+```bash
+cd /Users/playbi/code/py_learn/ctf_2026/KOH2026
+/Users/playbi/code/py_learn/.venv/bin/python koh_rainbow_specialist_pipeline.py --python-bin /Users/playbi/code/py_learn/.venv/bin/python --maps-dir map --aug-maps-dir map_aug --num-workers 8 --specialist-episodes 2500 --unified-episodes 8000 --cycles 2
+```
+
+输出：
+
+- `runs/final/attack_final.safetensors`
+- `runs/final/defense_final.safetensors`
 
 ## 6. 常见问题
 

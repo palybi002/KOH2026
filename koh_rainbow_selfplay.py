@@ -438,6 +438,19 @@ def _default_scripted_enemy(role: ROLE):
     return ScriptedDefensePolicy() if role == "attack" else ScriptedAttackPolicy()
 
 
+def _episode_metrics(role: ROLE, result: dict) -> tuple[float, float, float, str]:
+    if role == "attack":
+        enemy_alive = int(bool(result.get("ct1_alive"))) + int(bool(result.get("ct2_alive")))
+    else:
+        enemy_alive = int(bool(result.get("t1_alive"))) + int(bool(result.get("t2_alive")))
+
+    kills = float(max(0, 2 - enemy_alive))
+    planted = float(bool(result.get("bomb_planted")))
+    defused = float(result.get("reason") == "bomb_defused")
+    reason = str(result.get("reason", "unknown"))
+    return kills, planted, defused, reason
+
+
 @dataclass
 class RolloutWorker:
     env: KOHTeamEnv
@@ -480,6 +493,14 @@ def train(args: argparse.Namespace) -> None:
 
     policy_net = DQN(input_dim=OBSERVATION_DIM, output_dim=ACTION_COUNT * 2).to(device)
     target_net = DQN(input_dim=OBSERVATION_DIM, output_dim=ACTION_COUNT * 2).to(device)
+
+    if args.init_model:
+        init_path = Path(args.init_model)
+        if not init_path.exists():
+            raise FileNotFoundError(f"init model not found: {init_path}")
+        init_state = safetensors_load(str(init_path))
+        policy_net.load_state_dict(init_state, strict=True)
+
     target_net.load_state_dict(policy_net.state_dict())
     target_net.eval()
 
@@ -503,18 +524,35 @@ def train(args: argparse.Namespace) -> None:
     recent_rewards: deque[float] = deque(maxlen=50)
     recent_wins: deque[float] = deque(maxlen=100)
     recent_losses: deque[float] = deque(maxlen=500)
+    recent_kills: deque[float] = deque(maxlen=100)
+    recent_plants: deque[float] = deque(maxlen=100)
+    recent_defuses: deque[float] = deque(maxlen=100)
 
     global_step = 0
 
-    def _log_progress(ep_idx: int, episode_reward: float, opp_count: int, workers: int) -> None:
+    def _log_progress(
+        ep_idx: int,
+        episode_reward: float,
+        opp_count: int,
+        workers: int,
+        ep_kills: float,
+        ep_planted: float,
+        ep_defused: float,
+        reason: str,
+    ) -> None:
         avg_reward = sum(recent_rewards) / max(len(recent_rewards), 1)
         avg_loss = sum(recent_losses) / max(len(recent_losses), 1)
         win_rate = sum(recent_wins) / max(len(recent_wins), 1)
+        avg_kills = sum(recent_kills) / max(len(recent_kills), 1)
+        plant_rate = sum(recent_plants) / max(len(recent_plants), 1)
+        defuse_rate = sum(recent_defuses) / max(len(recent_defuses), 1)
         print(
             f"ep={ep_idx:5d} reward={episode_reward:8.2f} avg50={avg_reward:8.2f} "
             f"win100={win_rate:6.3f} eps={epsilon:6.4f} "
-            f"loss={avg_loss:8.5f} buf={len(replay_buffer):6d} "
-            f"opp_ckpt={opp_count} workers={workers}"
+            f"loss={avg_loss:8.5f} kills_ep={ep_kills:4.1f} kills100={avg_kills:4.2f} "
+            f"plant_ep={ep_planted:3.0f} plant100={plant_rate:5.3f} "
+            f"defuse_ep={ep_defused:3.0f} defuse100={defuse_rate:5.3f} "
+            f"reason={reason} buf={len(replay_buffer):6d} opp_ckpt={opp_count} workers={workers}"
         )
 
     if args.num_workers <= 1:
@@ -567,15 +605,17 @@ def train(args: argparse.Namespace) -> None:
                         discount=t_discount,
                     )
 
-                loss = optimize_model(
-                    policy_net=policy_net,
-                    target_net=target_net,
-                    optimizer=optimizer,
-                    replay_buffer=replay_buffer,
-                    batch_size=args.batch_size,
-                    device=device,
-                    grad_clip=args.grad_clip,
-                )
+                loss = None
+                if global_step % args.train_every == 0:
+                    loss = optimize_model(
+                        policy_net=policy_net,
+                        target_net=target_net,
+                        optimizer=optimizer,
+                        replay_buffer=replay_buffer,
+                        batch_size=args.batch_size,
+                        device=device,
+                        grad_clip=args.grad_clip,
+                    )
                 if loss is not None:
                     recent_losses.append(loss)
 
@@ -595,13 +635,26 @@ def train(args: argparse.Namespace) -> None:
                 or (args.role == "defense" and winner == "defender")
             )
             recent_wins.append(is_win)
+            ep_kills, ep_planted, ep_defused, reason = _episode_metrics(args.role, last_result)
+            recent_kills.append(ep_kills)
+            recent_plants.append(ep_planted)
+            recent_defuses.append(ep_defused)
 
             if args.save_every > 0 and snapshots_dir is not None and (episode + 1) % args.save_every == 0:
                 snap_path = snapshots_dir / f"{args.role}_ep{episode+1:05d}.safetensors"
                 safetensors_save(policy_net.state_dict(), str(snap_path))
 
-            if episode % args.log_interval == 0:
-                _log_progress(episode, episode_reward, opponent_pool.loaded_checkpoint_count, 1)
+            if (episode + 1) % args.log_interval == 0:
+                _log_progress(
+                    episode + 1,
+                    episode_reward,
+                    opponent_pool.loaded_checkpoint_count,
+                    1,
+                    ep_kills,
+                    ep_planted,
+                    ep_defused,
+                    reason,
+                )
     else:
         worker_count = min(args.num_workers, args.episodes)
         opponent_device = torch.device("cpu")
@@ -675,15 +728,17 @@ def train(args: argparse.Namespace) -> None:
                             discount=t_discount,
                         )
 
-                    loss = optimize_model(
-                        policy_net=policy_net,
-                        target_net=target_net,
-                        optimizer=optimizer,
-                        replay_buffer=replay_buffer,
-                        batch_size=args.batch_size,
-                        device=device,
-                        grad_clip=args.grad_clip,
-                    )
+                    loss = None
+                    if global_step % args.train_every == 0:
+                        loss = optimize_model(
+                            policy_net=policy_net,
+                            target_net=target_net,
+                            optimizer=optimizer,
+                            replay_buffer=replay_buffer,
+                            batch_size=args.batch_size,
+                            device=device,
+                            grad_clip=args.grad_clip,
+                        )
                     if loss is not None:
                         recent_losses.append(loss)
 
@@ -707,6 +762,12 @@ def train(args: argparse.Namespace) -> None:
                             or (args.role == "defense" and winner == "defender")
                         )
                         recent_wins.append(is_win)
+                        ep_kills, ep_planted, ep_defused, reason = _episode_metrics(
+                            args.role, worker.last_result or {}
+                        )
+                        recent_kills.append(ep_kills)
+                        recent_plants.append(ep_planted)
+                        recent_defuses.append(ep_defused)
 
                         if (
                             args.save_every > 0
@@ -716,12 +777,16 @@ def train(args: argparse.Namespace) -> None:
                             snap_path = snapshots_dir / f"{args.role}_ep{episodes_completed:05d}.safetensors"
                             safetensors_save(policy_net.state_dict(), str(snap_path))
 
-                        if episodes_completed % args.log_interval == 0 or episodes_completed == 1:
+                        if episodes_completed % args.log_interval == 0:
                             _log_progress(
                                 episodes_completed,
                                 worker.episode_reward,
                                 worker.opponent_pool.loaded_checkpoint_count,
                                 worker_count,
+                                ep_kills,
+                                ep_planted,
+                                ep_defused,
+                                reason,
                             )
 
                         if episodes_started < args.episodes:
@@ -742,6 +807,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--role", choices=["attack", "defense"], required=True)
     parser.add_argument("--episodes", type=int, default=12000)
     parser.add_argument("--output", default=None)
+    parser.add_argument("--init-model", default=None)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
         "--num-workers",
@@ -755,7 +821,7 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--gamma", type=float, default=0.99)
-    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--batch-size", type=int, default=192)
     parser.add_argument("--buffer-capacity", type=int, default=120000)
     parser.add_argument("--grad-clip", type=float, default=10.0)
 
@@ -765,11 +831,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--per-beta-frames", type=int, default=300000)
 
     parser.add_argument("--epsilon-start", type=float, default=1.0)
-    parser.add_argument("--epsilon-min", type=float, default=0.02)
-    parser.add_argument("--epsilon-decay", type=float, default=0.9996)
+    parser.add_argument("--epsilon-min", type=float, default=0.05)
+    parser.add_argument("--epsilon-decay", type=float, default=0.99995)
 
     parser.add_argument("--target-update-interval", type=int, default=500)
-    parser.add_argument("--reward-clip", type=float, default=30.0)
+    parser.add_argument("--reward-clip", type=float, default=0.0)
 
     parser.add_argument("--opponent-dir", default=None)
     parser.add_argument("--opponent-scripted-prob", type=float, default=0.4)
@@ -778,13 +844,16 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--save-every", type=int, default=1000)
     parser.add_argument("--snapshots-dir", default=None)
-    parser.add_argument("--log-interval", type=int, default=50)
+    parser.add_argument("--log-interval", type=int, default=1)
+    parser.add_argument("--train-every", type=int, default=2)
 
     args = parser.parse_args()
     if not args.map_file and not args.maps_dir:
         parser.error("Must pass --map or --maps-dir")
     if args.num_workers < 1:
         parser.error("--num-workers must be >= 1")
+    if args.train_every < 1:
+        parser.error("--train-every must be >= 1")
     return args
 
 

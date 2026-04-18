@@ -142,24 +142,28 @@ class ScriptedDefensePolicy:
         )
 ASCII_MAP_CHARS = {".", "#", "A", "B", "T", "C"}
 
-# Reward design stays teaching-oriented on purpose:
-# keep the signals compact and readable, but make them phase-aware so the
-# baseline better matches the current two-site plant / post-plant game flow.
-STEP_PENALTY = -0.05
-KILL_REWARD = 5.0
-DEATH_PENALTY = -4.0
-DISCOVERY_REWARD = 0.25
-ATTACK_PROGRESS_REWARD = 1.5
-DEFENSE_DENIAL_REWARD = 1.0
-PROGRESS_LOSS_PENALTY = -0.75
-POST_PLANT_TICK_REWARD = 0.15
-POST_PLANT_TICK_PENALTY = -0.15
-DEFUSE_PROGRESS_REWARD = 2.5
-DEFUSE_THREAT_PENALTY = -2.0
-PLANT_SUCCESS_REWARD = 3.0
-DEFUSE_SUCCESS_REWARD = 3.0
-WIN_REWARD = 100.0
-LOSS_REWARD = -100.0
+# Reward coefficients are tuned to reduce all-negative trajectories and
+# strengthen objective-oriented learning signals.
+STEP_PENALTY = -0.015
+KILL_REWARD = 10.0
+KILL_MID_ROUND_BONUS = 0.20
+KILL_LATE_ROUND_BONUS = 0.35
+KILL_CLUTCH_BONUS = 0.45
+KILL_POST_PLANT_BONUS = 0.20
+DEATH_PENALTY = -4.5
+DISCOVERY_REWARD = 0.30
+ATTACK_PROGRESS_REWARD = 2.0
+DEFENSE_DENIAL_REWARD = 1.6
+PROGRESS_LOSS_PENALTY = -1.0
+POST_PLANT_TICK_REWARD = 0.30
+POST_PLANT_TICK_PENALTY = -0.20
+DEFUSE_PROGRESS_REWARD = 3.2
+DEFUSE_THREAT_PENALTY = -3.0
+PLANT_SUCCESS_REWARD = 7.0
+DEFUSE_SUCCESS_REWARD = 8.5
+APPROACH_SITE_REWARD = 2.5
+WIN_REWARD = 160.0
+LOSS_REWARD = -120.0
 
 
 def normalize_map_text(text: str) -> str:
@@ -344,6 +348,20 @@ class KOHTeamEnv:
             total += int(obs[base + 15] > 0.5)
         return total
 
+    @staticmethod
+    def _nearest_site_distance(obs: np.ndarray) -> float:
+        nearest = 1.0
+        has_alive = False
+        for player_idx in range(2):
+            base = player_idx * PLAYER_OBS_DIM
+            if obs[base] < 0.5:
+                continue
+            has_alive = True
+            dist_a = float(obs[base + 34])
+            dist_b = float(obs[base + 35])
+            nearest = min(nearest, dist_a, dist_b)
+        return nearest if has_alive else 1.0
+
     def _reward(
         self,
         prev_obs: np.ndarray,
@@ -363,7 +381,18 @@ class KOHTeamEnv:
 
         enemy_kills = prev_enemy_alive - self._enemy_alive_count()
         own_losses = prev_own_alive - self._own_alive_count()
-        reward += KILL_REWARD * float(enemy_kills)
+        kill_multiplier = 1.0
+        alive_total = prev_enemy_alive + prev_own_alive
+        if alive_total <= 2:
+            kill_multiplier += KILL_LATE_ROUND_BONUS
+        elif alive_total == 3:
+            kill_multiplier += KILL_MID_ROUND_BONUS
+        alive_disadvantage = max(0, prev_enemy_alive - prev_own_alive)
+        if alive_disadvantage > 0:
+            kill_multiplier += KILL_CLUTCH_BONUS * float(alive_disadvantage)
+        if prev_bomb_planted:
+            kill_multiplier += KILL_POST_PLANT_BONUS
+        reward += KILL_REWARD * kill_multiplier * float(enemy_kills)
         reward += DEATH_PENALTY * float(own_losses)
 
         newly_visible = self._visible_enemy_count(obs) - self._visible_enemy_count(
@@ -383,8 +412,11 @@ class KOHTeamEnv:
         ) + int(prev_site_b_progress <= 0.0 < current_site_b_progress)
         defuse_gain = max(0.0, float(self.env.defuse_progress) - prev_defuse)
         timer_delta = max(0.0, prev_bomb_timer - float(self.env.bomb_timer))
+        site_approach_gain = max(0.0, self._nearest_site_distance(prev_obs) - self._nearest_site_distance(obs))
 
         if self.role == "attack":
+            if not prev_bomb_planted and not self.env.bomb_planted:
+                reward += APPROACH_SITE_REWARD * site_approach_gain
             reward += ATTACK_PROGRESS_REWARD * site_progress_gain
             reward += 0.25 * float(newly_contested_sites)
             reward += PROGRESS_LOSS_PENALTY * site_progress_loss
