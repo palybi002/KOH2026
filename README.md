@@ -45,9 +45,18 @@
 
 ### 3.1 必要文件
 
-你必须把官方提供的 `koh_env.py` 放到当前目录（与 `koh_baseline_template.py` 同级），否则训练器会报错：
+`koh_env.py` 是比赛平台下发的官方环境文件，本仓库不会自动生成它。
+
+你必须先从平台下载 `koh_env.py`，并放到当前目录（与 `koh_baseline_template.py` 同级），否则训练器会报错：
 
 `ModuleNotFoundError: No module named 'koh_env'`
+
+可先自检：
+
+```bash
+cd /Users/playbi/code/py_learn/ctf_2026/KOH2026
+ls -l koh_env.py
+```
 
 ### 3.2 Python 依赖
 

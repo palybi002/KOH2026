@@ -11,6 +11,12 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT_DIR"
 
+if [[ ! -f koh_env.py ]]; then
+  echo "[error] missing koh_env.py in $ROOT_DIR" >&2
+  echo "[hint] download koh_env.py from the competition platform and place it beside koh_baseline_template.py" >&2
+  exit 1
+fi
+
 mkdir -p map_aug runs/pool_attack runs/pool_defense runs/final
 
 PYTHON_BIN=${PYTHON_BIN:-python}
