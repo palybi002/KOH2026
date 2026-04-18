@@ -6,10 +6,12 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 import uuid
+from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 from urllib import error, parse, request
@@ -324,23 +326,192 @@ def sync_round_data(
     }
 
 
-def run_training(project_dir: Path, python_bin: str, num_workers: int, cycles: int) -> None:
-    script_path = project_dir / "train_crossplay_cycle.sh"
+def _normalize_name(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
+def _extract_match_map_name(match_item: Dict[str, Any]) -> str:
+    direct_keys = (
+        "map",
+        "map_name",
+        "mapName",
+        "round_map",
+        "round_map_name",
+        "map_filename",
+    )
+    for key in direct_keys:
+        value = match_item.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, dict):
+            for sub_key in ("name", "map_name", "filename"):
+                sub = value.get(sub_key)
+                if isinstance(sub, str) and sub.strip():
+                    return sub.strip()
+    return ""
+
+
+def _extract_winner_role(match_item: Dict[str, Any]) -> Optional[str]:
+    candidates: list[Any] = [
+        match_item.get("winner"),
+        match_item.get("winner_role"),
+        match_item.get("winnerRole"),
+        match_item.get("winning_role"),
+        match_item.get("winningRole"),
+        match_item.get("winner_side"),
+        match_item.get("winnerSide"),
+        match_item.get("winner_team"),
+        match_item.get("winnerTeam"),
+    ]
+    result_obj = match_item.get("result")
+    if isinstance(result_obj, dict):
+        candidates.extend(
+            [
+                result_obj.get("winner"),
+                result_obj.get("winner_role"),
+                result_obj.get("winnerRole"),
+            ]
+        )
+
+    for value in candidates:
+        if not isinstance(value, str):
+            continue
+        token = value.strip().lower()
+        if token in {"attack", "attacker", "t", "terrorist", "offense", "offensive"}:
+            return "attack"
+        if token in {"defense", "defender", "ct", "counter", "counterterrorist", "defensive"}:
+            return "defense"
+    return None
+
+
+def _build_weighted_map_dirs(
+    project_dir: Path,
+    round_id: int,
+    win_reuse_factor: int,
+) -> tuple[Path, Path]:
+    map_dir = project_dir / "map"
+    maps = sorted(map_dir.glob("*.txt"))
+    if not maps:
+        raise RuntimeError(f"no maps found in {map_dir}")
+
+    normalized_to_stem: Dict[str, str] = {}
+    stem_to_path: Dict[str, Path] = {}
+    for mp in maps:
+        stem_to_path[mp.stem] = mp
+        normalized_to_stem[_normalize_name(mp.stem)] = mp.stem
+
+    wins_by_role: Dict[str, Dict[str, int]] = {
+        "attack": defaultdict(int),
+        "defense": defaultdict(int),
+    }
+
+    matches_dir = project_dir / "auto_data" / f"round_{round_id}" / "matches"
+    if matches_dir.exists():
+        for match_file in sorted(matches_dir.glob("*.json")):
+            try:
+                payload = json.loads(match_file.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(payload, dict):
+                continue
+
+            winner_role = _extract_winner_role(payload)
+            if winner_role is None:
+                continue
+
+            map_name = _extract_match_map_name(payload)
+            stem = ""
+            if map_name:
+                norm = _normalize_name(Path(map_name).stem)
+                stem = normalized_to_stem.get(norm, "")
+                if not stem:
+                    for known_norm, known_stem in normalized_to_stem.items():
+                        if known_norm and known_norm in norm:
+                            stem = known_stem
+                            break
+            if not stem:
+                continue
+
+            wins_by_role[winner_role][stem] += 1
+
+    weighted_root = project_dir / "auto_data" / f"round_{round_id}" / "weighted_maps"
+    attack_dir = weighted_root / "attack"
+    defense_dir = weighted_root / "defense"
+    for out_dir in (attack_dir, defense_dir):
+        if out_dir.exists():
+            shutil.rmtree(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    for role, out_dir in (("attack", attack_dir), ("defense", defense_dir)):
+        for stem, mp in stem_to_path.items():
+            out_base = out_dir / f"{stem}__base.txt"
+            shutil.copy2(mp, out_base)
+
+            win_count = int(wins_by_role[role].get(stem, 0))
+            extra = max(0, win_count * max(0, win_reuse_factor))
+            extra = min(extra, 12)
+            for idx in range(extra):
+                out_rep = out_dir / f"{stem}__winrep{idx+1:02d}.txt"
+                shutil.copy2(mp, out_rep)
+
+    return attack_dir, defense_dir
+
+
+def run_training(
+    project_dir: Path,
+    python_bin: str,
+    num_workers: int,
+    cycles: int,
+    train_method: str,
+    round_id: int,
+    train_repeats: int,
+    win_reuse_factor: int,
+    episodes_per_iter: int,
+    save_every_iter: int,
+) -> None:
+    if train_method == "ppo":
+        script_path = project_dir / "train_ppo_cycle.sh"
+    else:
+        script_path = project_dir / "train_crossplay_cycle.sh"
     if not script_path.exists():
         raise RuntimeError(f"missing script: {script_path}")
 
     env = os.environ.copy()
     env["PYTHON_BIN"] = python_bin
     env["NUM_WORKERS"] = str(max(1, num_workers))
+    env["TRAIN_REPEATS"] = str(max(1, train_repeats))
+    env["EPISODES_PER_ITER"] = str(max(100, episodes_per_iter))
+    env["SAVE_EVERY_ITER"] = str(max(1, save_every_iter))
+
+    attack_maps_dir, defense_maps_dir = _build_weighted_map_dirs(
+        project_dir=project_dir,
+        round_id=round_id,
+        win_reuse_factor=win_reuse_factor,
+    )
+    env["ATTACK_MAPS_DIR"] = str(attack_maps_dir)
+    env["DEFENSE_MAPS_DIR"] = str(defense_maps_dir)
 
     cmd = ["bash", str(script_path), str(max(1, cycles))]
-    print("[train]", " ".join(cmd))
+    print("[train]", " ".join(cmd), f"method={train_method}")
     subprocess.run(cmd, cwd=str(project_dir), env=env, check=True)
 
 
-def upload_models(client: KOHClient, project_dir: Path) -> Dict[str, Any]:
-    attack_model = project_dir / "runs" / "final" / "attack_final.safetensors"
-    defense_model = project_dir / "runs" / "final" / "defense_final.safetensors"
+def upload_models(
+    client: KOHClient,
+    project_dir: Path,
+    attack_model_path: str,
+    defense_model_path: str,
+) -> Dict[str, Any]:
+    attack_model = Path(attack_model_path)
+    defense_model = Path(defense_model_path)
+
+    if not attack_model.is_absolute():
+        attack_model = (project_dir / attack_model).resolve()
+    if not defense_model.is_absolute():
+        defense_model = (project_dir / defense_model).resolve()
+
+    print(f"[upload] attack_model={attack_model}")
+    print(f"[upload] defense_model={defense_model}")
 
     attack_res = client.upload_submission("attack", attack_model)
     defense_res = client.upload_submission("defense", defense_model)
@@ -390,12 +561,23 @@ def run_once(args: argparse.Namespace) -> None:
             python_bin=args.python_bin,
             num_workers=args.num_workers,
             cycles=args.cycles,
+            train_method=args.train_method,
+            round_id=round_id,
+            train_repeats=args.train_repeats,
+            win_reuse_factor=args.win_reuse_factor,
+            episodes_per_iter=args.episodes_per_iter,
+            save_every_iter=args.save_every_iter,
         )
     else:
         print("[train] skipped")
 
     if args.upload:
-        upload_result = upload_models(client=client, project_dir=project_dir)
+        upload_result = upload_models(
+            client=client,
+            project_dir=project_dir,
+            attack_model_path=args.attack_model,
+            defense_model_path=args.defense_model,
+        )
         print(f"[upload] attack={upload_result['attack']}")
         print(f"[upload] defense={upload_result['defense']}")
     else:
@@ -422,6 +604,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cycles", type=int, default=1)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--timeout", type=int, default=30)
+    parser.add_argument("--train-method", choices=["dqn", "ppo"], default="ppo")
+    parser.add_argument("--train-repeats", type=int, default=2)
+    parser.add_argument("--win-reuse-factor", type=int, default=2)
+    parser.add_argument("--episodes-per-iter", type=int, default=1200)
+    parser.add_argument("--save-every-iter", type=int, default=1)
+    parser.add_argument(
+        "--attack-model",
+        default="m0feng_model/champion_attack_ft.safetensors",
+        help="attack model path to upload (absolute path or relative to project-dir)",
+    )
+    parser.add_argument(
+        "--defense-model",
+        default="m0feng_model/champion_defense_ft_stage3_postplant1000.safetensors",
+        help="defense model path to upload (absolute path or relative to project-dir)",
+    )
 
     parser.add_argument("--state-file", default=".koh_auto_state.json")
 
@@ -455,6 +652,14 @@ def parse_args() -> argparse.Namespace:
         parser.error("--num-workers must be >= 1")
     if args.cycles < 1:
         parser.error("--cycles must be >= 1")
+    if args.train_repeats < 1:
+        parser.error("--train-repeats must be >= 1")
+    if args.win_reuse_factor < 0:
+        parser.error("--win-reuse-factor must be >= 0")
+    if args.episodes_per_iter < 100:
+        parser.error("--episodes-per-iter must be >= 100")
+    if args.save_every_iter < 1:
+        parser.error("--save-every-iter must be >= 1")
     if args.loop_minutes < 0:
         parser.error("--loop-minutes must be >= 0")
     return args
